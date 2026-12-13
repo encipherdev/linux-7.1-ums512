@@ -28,9 +28,13 @@ struct sprd_pcm_dma_data {
 
 struct sprd_pcm_dma_private {
 	struct snd_pcm_substream *substream;
+	struct sprd_pcm_dma_params *dma_params;
 	struct sprd_pcm_dma_data data[SPRD_PCM_CHANNEL_MAX];
 	int hw_chan;
 	int dma_addr_offset;
+	int channels;
+	size_t totsize;
+	size_t period;
 };
 
 static const struct snd_pcm_hardware sprd_pcm_hardware = {
@@ -184,6 +188,95 @@ static int sprd_pcm_request_dma_channel(struct snd_soc_component *component,
 	return 0;
 }
 
+static int sprd_pcm_prep_dma_descs(struct snd_soc_component *component,
+				   struct snd_pcm_substream *substream)
+{
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	struct sprd_pcm_dma_private *dma_private = runtime->private_data;
+	struct sprd_pcm_dma_params *dma_params = dma_private->dma_params;
+	int is_playback = substream->stream == SNDRV_PCM_STREAM_PLAYBACK;
+	int channels = dma_private->channels;
+	size_t totsize = dma_private->totsize;
+	size_t period = dma_private->period;
+	struct scatterlist *sg;
+	unsigned long flags;
+	int ret, i, j, sg_num;
+
+	if (!dma_params || !period || !totsize)
+		return 0;
+
+	sg_num = totsize / period;
+	sg = devm_kcalloc(component->dev, sg_num, sizeof(*sg), GFP_KERNEL);
+	if (!sg)
+		return -ENOMEM;
+
+	for (i = 0; i < channels; i++) {
+		struct sprd_pcm_dma_data *data = &dma_private->data[i];
+		struct dma_chan *chan = data->chan;
+		struct dma_slave_config config = { };
+		struct sprd_dma_linklist link = { };
+		enum dma_transfer_direction dir;
+		struct scatterlist *sgt = sg;
+
+		if (!chan || data->desc)
+			continue;
+
+		config.src_maxburst = dma_params->fragment_len[i];
+		config.src_addr_width = dma_params->datawidth[i];
+		config.dst_addr_width = dma_params->datawidth[i];
+		if (is_playback) {
+			config.src_addr = runtime->dma_addr +
+				i * dma_private->dma_addr_offset;
+			config.dst_addr = dma_params->dev_phys[i];
+			dir = DMA_MEM_TO_DEV;
+		} else {
+			config.src_addr = dma_params->dev_phys[i];
+			config.dst_addr = runtime->dma_addr +
+				i * dma_private->dma_addr_offset;
+			dir = DMA_DEV_TO_MEM;
+		}
+
+		sg_init_table(sgt, sg_num);
+		for (j = 0; j < sg_num; j++, sgt++) {
+			u32 sg_len = period / channels;
+
+			sg_dma_len(sgt) = sg_len;
+			sg_dma_address(sgt) = runtime->dma_addr +
+				i * dma_private->dma_addr_offset + sg_len * j;
+		}
+
+		link.virt_addr = (unsigned long)data->virt;
+		link.phy_addr = data->phys;
+
+		ret = dmaengine_slave_config(chan, &config);
+		if (ret) {
+			dev_err(component->dev,
+				"failed to set slave configuration: %d\n", ret);
+			devm_kfree(component->dev, sg);
+			return ret;
+		}
+
+		flags = SPRD_DMA_FLAGS(SPRD_DMA_CHN_MODE_NONE, SPRD_DMA_NO_TRG,
+				       SPRD_DMA_FRAG_REQ, SPRD_DMA_TRANS_INT);
+		data->desc = chan->device->device_prep_slave_sg(chan, sg,
+								sg_num, dir,
+								flags, &link);
+		if (!data->desc) {
+			dev_err(component->dev, "failed to prepare slave sg\n");
+			devm_kfree(component->dev, sg);
+			return -ENOMEM;
+		}
+
+		if (!runtime->no_period_wakeup) {
+			data->desc->callback = sprd_pcm_dma_complete;
+			data->desc->callback_param = dma_private;
+		}
+	}
+
+	devm_kfree(component->dev, sg);
+	return 0;
+}
+
 static int sprd_pcm_hw_params(struct snd_soc_component *component,
 			      struct snd_pcm_substream *substream,
 			      struct snd_pcm_hw_params *params)
@@ -195,10 +288,7 @@ static int sprd_pcm_hw_params(struct snd_soc_component *component,
 	size_t totsize = params_buffer_bytes(params);
 	size_t period = params_period_bytes(params);
 	int channels = params_channels(params);
-	int is_playback = substream->stream == SNDRV_PCM_STREAM_PLAYBACK;
-	struct scatterlist *sg;
-	unsigned long flags;
-	int ret, i, j, sg_num;
+	int ret;
 
 	dma_params = snd_soc_dai_get_dma_data(snd_soc_rtd_to_cpu(rtd, 0), substream);
 	if (!dma_params) {
@@ -225,91 +315,25 @@ static int sprd_pcm_hw_params(struct snd_soc_component *component,
 	if (ret)
 		return ret;
 
-	sg_num = totsize / period;
+	dma_private->dma_params = dma_params;
+	dma_private->channels = channels;
+	dma_private->totsize = totsize;
+	dma_private->period = period;
 	dma_private->dma_addr_offset = totsize / channels;
 
-	sg = devm_kcalloc(component->dev, sg_num, sizeof(*sg), GFP_KERNEL);
-	if (!sg) {
-		ret = -ENOMEM;
-		goto sg_err;
+	ret = sprd_pcm_prep_dma_descs(component, substream);
+	if (ret) {
+		sprd_pcm_release_dma_channel(substream);
+		return ret;
 	}
-
-	for (i = 0; i < channels; i++) {
-		struct sprd_pcm_dma_data *data = &dma_private->data[i];
-		struct dma_chan *chan = data->chan;
-		struct dma_slave_config config = { };
-		struct sprd_dma_linklist link = { };
-		enum dma_transfer_direction dir;
-		struct scatterlist *sgt = sg;
-
-		config.src_maxburst = dma_params->fragment_len[i];
-		config.src_addr_width = dma_params->datawidth[i];
-		config.dst_addr_width = dma_params->datawidth[i];
-		if (is_playback) {
-			config.src_addr = runtime->dma_addr +
-				i * dma_private->dma_addr_offset;
-			config.dst_addr = dma_params->dev_phys[i];
-			dir = DMA_MEM_TO_DEV;
-		} else {
-			config.src_addr = dma_params->dev_phys[i];
-			config.dst_addr = runtime->dma_addr +
-				i * dma_private->dma_addr_offset;
-			dir = DMA_DEV_TO_MEM;
-		}
-
-		sg_init_table(sgt, sg_num);
-		for (j = 0; j < sg_num; j++, sgt++) {
-			u32 sg_len = period / channels;
-
-			sg_dma_len(sgt) = sg_len;
-			sg_dma_address(sgt) = runtime->dma_addr +
-				i * dma_private->dma_addr_offset + sg_len * j;
-		}
-
-		/*
-		 * Configure the link-list address for the DMA engine link-list
-		 * mode.
-		 */
-		link.virt_addr = (unsigned long)data->virt;
-		link.phy_addr = data->phys;
-
-		ret = dmaengine_slave_config(chan, &config);
-		if (ret) {
-			dev_err(component->dev,
-				"failed to set slave configuration: %d\n", ret);
-			goto config_err;
-		}
-
-		/*
-		 * We configure the DMA request mode, interrupt mode, channel
-		 * mode and channel trigger mode by the flags.
-		 */
-		flags = SPRD_DMA_FLAGS(SPRD_DMA_CHN_MODE_NONE, SPRD_DMA_NO_TRG,
-				       SPRD_DMA_FRAG_REQ, SPRD_DMA_TRANS_INT);
-		data->desc = chan->device->device_prep_slave_sg(chan, sg,
-								sg_num, dir,
-								flags, &link);
-		if (!data->desc) {
-			dev_err(component->dev, "failed to prepare slave sg\n");
-			ret = -ENOMEM;
-			goto config_err;
-		}
-
-		if (!runtime->no_period_wakeup) {
-			data->desc->callback = sprd_pcm_dma_complete;
-			data->desc->callback_param = dma_private;
-		}
-	}
-
-	devm_kfree(component->dev, sg);
 
 	return 0;
+}
 
-config_err:
-	devm_kfree(component->dev, sg);
-sg_err:
-	sprd_pcm_release_dma_channel(substream);
-	return ret;
+static int sprd_pcm_prepare(struct snd_soc_component *component,
+			    struct snd_pcm_substream *substream)
+{
+	return sprd_pcm_prep_dma_descs(component, substream);
 }
 
 static int sprd_pcm_hw_free(struct snd_soc_component *component,
@@ -324,8 +348,11 @@ static int sprd_pcm_trigger(struct snd_soc_component *component,
 			    struct snd_pcm_substream *substream, int cmd)
 {
 	struct sprd_pcm_dma_private *dma_private =
-		substream->runtime->private_data;
+		substream->runtime ? substream->runtime->private_data : NULL;
 	int ret = 0, i;
+
+	if (!dma_private)
+		return 0;
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
@@ -336,6 +363,7 @@ static int sprd_pcm_trigger(struct snd_soc_component *component,
 				continue;
 
 			data->cookie = dmaengine_submit(data->desc);
+			data->desc = NULL;
 			ret = dma_submit_error(data->cookie);
 			if (ret) {
 				dev_err(component->dev,
@@ -364,6 +392,7 @@ static int sprd_pcm_trigger(struct snd_soc_component *component,
 
 			if (data->chan)
 				dmaengine_terminate_async(data->chan);
+			data->desc = NULL;
 		}
 
 		break;
@@ -460,6 +489,7 @@ static const struct snd_soc_component_driver sprd_soc_component = {
 	.open		= sprd_pcm_open,
 	.close		= sprd_pcm_close,
 	.hw_params	= sprd_pcm_hw_params,
+	.prepare	= sprd_pcm_prepare,
 	.hw_free	= sprd_pcm_hw_free,
 	.trigger	= sprd_pcm_trigger,
 	.pointer	= sprd_pcm_pointer,
